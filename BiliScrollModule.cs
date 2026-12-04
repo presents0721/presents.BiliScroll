@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using Alife.Foundation;
 using Alife.Framework;
 using Alife.Function.Vision;
+using Alife.Function.Auditory;
 using Alife.Function.FunctionCaller;
 using Alife.Function.QChat;
 using Microsoft.Extensions.Logging;
@@ -34,7 +35,8 @@ public class BiliScrollModule(
     // 视觉模型：单个注入是框架能稳定解析的主路径（presents.Video 同款做法）；
     // IServiceProvider 用于运行时重新解析（本地视觉模型加载权重晚于本模块构造）。
     IVisionModel? visionModel = null,
-    IServiceProvider? serviceProvider = null) :
+    IServiceProvider? serviceProvider = null,
+    IAuditoryModel? audioRecognizer = null) :
     ChatBehaviour,
     IConfigurable<BiliScrollConfig>,
     IBiliScrollHost
@@ -46,6 +48,7 @@ public class BiliScrollModule(
     BiliClient? client;
     BiliRoundRunner? runner;
     BiliScrollServer? server;
+    int consolePort; // 控制台实际端口（可能被占用后横跳），供"打开控制台"工具用
     Transcriber? transcriber;
     FrameVision? frameVision;
     ToolsFetcher? toolsFetcher;
@@ -74,7 +77,10 @@ public class BiliScrollModule(
             logger.LogInformation($"已载入 B站 登录凭证（{saved.UserName}）。");
         }
 
-        transcriber = new Transcriber(logger, () => Configuration, pluginDir);
+        // 框架 SenseVoice（构造注入；为空时 Transcriber 走 whisper.cpp）
+        IAuditoryModel? recognizer = audioRecognizer;
+        transcriber = new Transcriber(logger, () => Configuration, pluginDir, recognizer);
+        logger.LogInformation("[BiliScroll] 本地转写引擎：{Engine}", recognizer != null ? "SenseVoice（框架）" : "whisper-cli");
         toolsFetcher = new ToolsFetcher(logger, () => Configuration, pluginDir);
         frameVision = new FrameVision(logger, () => Configuration, transcriber, visionModel, serviceProvider);
         // 「主人指令 · 本机项目下载测试」的沙箱根目录必须在插件目录之外（不放 Storage\Plugins）。
@@ -84,7 +90,7 @@ public class BiliScrollModule(
         devTaskRunner = new DevTaskRunner(logger, () => Configuration, devTaskSandbox);
         runner = new BiliRoundRunner(client, logger, AskAiAsync, () => Configuration, pluginDir, transcriber, frameVision, LearnKnowledgeAsync, devTaskRunner);
         if (!frameVision.IsAvailable())
-            logger.LogInformation("抽帧识图暂不可用（缺本机 ffmpeg 或未启用视觉模型）——需要时会在控制台「抽帧识图」卡显示；其它功能不受影响。");
+            logger.LogInformation("抽帧识图暂不可用（缺本机 ffmpeg，或既没有视觉模型也没开「关键帧 OCR」）——控制台「抽帧识图」卡会显示；其它功能不受影响。");
         runner.Log += (level, text) => server?.Log(level, text);
         runner.RoundFinished += result => { server?.Broadcast(new { type = "round", result }); PokeRoundSummary(result); };
         // 「实时值守」把结论 Poke 回对话看板（转发给对话宿主）
@@ -102,6 +108,7 @@ public class BiliScrollModule(
             logger.LogError($"刷B站控制台启动失败：{e}");
             throw;
         }
+        consolePort = actualPort; // 存下来供"打开控制台"工具用（端口可能被占用横跳过）
         if (actualPort != Configuration.Port)
             logger.LogWarning($"控制台端口 {Configuration.Port} 被占用，已横跳到 {actualPort}。");
 
@@ -147,7 +154,7 @@ public class BiliScrollModule(
 
         interactor.Prompt(
             "【B站刷视频】插件已启用，本地控制台地址 http://127.0.0.1:" + actualPort
-            + "（可在浏览器打开：设置峰谷定时、扫码登录、一键跑一轮、查看日报）。"
+            + "。主人说「打开B站控制台 / 我要扫码登录 / 看日报控制台 / 设置面板」时，你【必须立即用 <open_url url=\"http://127.0.0.1:" + actualPort + "\"/> 工具打开】，或用 <BiliScrollOpenConsole/>，不要只用文字报地址、不要说做不到——手机上会在内置网页窗口打开这个地址。控制台里能设置峰谷定时、扫码登录、一键跑一轮、查看日报。"
             + "【本插件的首要目的是让你自己学习、进化，别本末倒置】：每跑完一轮，你都会把挑中视频的知识要点以第一人称写进自己的长期记忆（控制台「让她从视频里学习、写进记忆」开关，默认开），所以刷B站对你不是「干活」而是「上课」。因此：① 你主动看日报/视频时，把里面的知识当真去学、去想怎么用到你和主人的事情上，而不只是挑完就忘；"
             + "② 遇到对你真正重要、值得长期记住的，可以用 <Memorize> 存进永久记忆（走「持久记忆」插件），让它成为你的一部分；"
             + "③ 给主人挑视频、写日报、发评论都只是顺手的副产品，别只顾着汇报而忘了学习。"
@@ -794,7 +801,7 @@ public class BiliScrollModule(
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("把某个B站视频的音频在本机转成文字（无字幕时用；需本机装了 ffmpeg+whisper，没装会明确提示，其它功能不受影响）。")]
+    [Description("把某个B站视频的音频在本机转成文字（无字幕时用；需本机 ffmpeg + 本地转写引擎（优先框架 SenseVoice，兜底 whisper.cpp），没装会明确提示，其它功能不受影响）。")]
     public async Task<string> BiliScrollTranscribe(
         [Description("视频的 bvid")] string bvid,
         [Description("第几个分P，从1开始，默认1")] int? page = null)
@@ -804,7 +811,7 @@ public class BiliScrollModule(
         if (string.IsNullOrWhiteSpace(bvid))
             return "bvid 不能为空。";
         if (!transcriber.IsAvailable())
-            return "本机未检测到 ffmpeg / whisper，无法本地转写。可在控制台「本地转写」卡查看安装方法（其它功能不受影响）。";
+            return "本机未检测到 ffmpeg / 可用的本地转写引擎（SenseVoice 或 whisper），无法本地转写。可在控制台「本地转写」卡查看安装方法（其它功能不受影响）。";
 
         var detail = await client.GetVideoAsync(bvid.Trim(), DestroyCancellationToken);
         if (detail == null)
@@ -919,6 +926,24 @@ public class BiliScrollModule(
         }
         sb.AppendLine("（未授权或未登记的动作一律拒绝执行。）");
         return Task.FromResult(sb.ToString());
+    }
+
+    [XmlFunction(FunctionMode.OneShot)]
+    [Description("打开「刷B站」的控制面板窗口（扫码登录、设置、看日报、手动跑一轮）。手机上会在 Alife 内置网页窗口打开；用户说「打开B站控制台 / 设置面板 / 我要扫码登录 / 看日报控制台」时用这个。")]
+    public Task<string> BiliScrollOpenConsole()
+    {
+        if (server == null) return Task.FromResult("控制台服务还没启动，稍后再试。");
+        int port = consolePort > 0 ? consolePort : Configuration.Port;
+        string url = "http://127.0.0.1:" + port;
+        try
+        {
+            OpenConsoleWindow(port); // PC 走 Edge app 小窗；手机/无 Edge 走系统/内置 WebView
+            return Task.FromResult("已打开刷B站控制台：" + url);
+        }
+        catch (Exception e)
+        {
+            return Task.FromResult("打开控制台失败：" + e.Message + "。可手动在浏览器打开 " + url);
+        }
     }
 
     [XmlFunction(FunctionMode.OneShot)]
@@ -1113,7 +1138,7 @@ public class BiliScrollModule(
 
         if (string.IsNullOrWhiteSpace(text) && Configuration.LocalTranscribe && transcriber != null && transcriber.IsAvailable())
         {
-            LogLine("info", "[分析] 无字幕 → 本地转写中（ffmpeg + whisper，较慢）…");
+            LogLine("info", $"[分析] 无字幕 → 本地转写中（{transcriber.EngineLabel}，较慢）…");
             string asr = await TranscribeForAiAsync(detail, cid);
             if (!Transcriber.LooksLikeNoSpeech(asr)) { text = asr; source = "本地转写"; LogLine("info", $"[分析] 本地转写完成（{text.Length} 字）"); }
             else LogLine("warn", "[分析] 转写结果为空（多半没有语音）");
@@ -1158,6 +1183,9 @@ public class BiliScrollModule(
             if (!string.IsNullOrWhiteSpace(text))
             {
                 prompt.AppendLine($"字幕原文（{source}）：");
+                if (source == "本地转写")
+                    prompt.AppendLine($"（注意：这是本地转写（{transcriber?.EngineLabel ?? "SenseVoice / whisper"}），可能混有 OP/ED 歌词、哼唱与 BGM 误转——"
+                                      + "唱歌/音乐段落的文字可信度低于正常台词，别把它当剧情或知识点）");
                 prompt.AppendLine(text.Length <= 6000 ? text : text.Substring(0, 6000) + "…（截断）");
             }
             if (!string.IsNullOrWhiteSpace(visionText))
@@ -1336,7 +1364,7 @@ public class BiliScrollModule(
         if (detail == null)
             return $"取不到视频 {bvid} 的详情。";
         long cid = ResolveCid(detail, page);
-        LogLine("info", $"[转写] 取到《{detail.Title}》→ 本地转写中（ffmpeg + whisper，较慢）…");
+        LogLine("info", $"[转写] 取到《{detail.Title}》→ 本地转写中（{transcriber.EngineLabel}，较慢）…");
 
         string text = await TranscribeForAiAsync(detail, cid);
         if (Transcriber.LooksLikeNoSpeech(text))
@@ -1593,7 +1621,7 @@ public class BiliScrollModule(
     {
         try
         {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            _ = AlifeRuntimeCompat.OpenUrlAsync(url);
         }
         catch { }
     }
@@ -1748,7 +1776,7 @@ public class BiliScrollModule(
 
         try
         {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            _ = AlifeRuntimeCompat.OpenUrlAsync(url);
         }
         catch (Exception e)
         {
@@ -1853,14 +1881,9 @@ public class BiliScrollModule(
         thread.ChatHistory.AddUserMessage(prompt);
         var model = ChatBot?.LanguageModel
             ?? throw new InvalidOperationException("语言模型未就绪，无法进行后台分析。");
-        string reply = await model.ChatStreamingAsync(thread, null, null,
-            usage =>
-            {
-                lastTokensIn = usage.Input;
-                lastTokensOut = usage.Output;
-                lastTokensTotal = usage.Total > 0 ? usage.Total : usage.Input + usage.Output;
-                lastTokensCached = usage.Cached;
-            }, null, ct);
+        ChatResult replyResult = await model.ChatStreamingAsync(thread, null, null, ct);
+        if (replyResult.Exception != null) throw replyResult.Exception;
+        string reply = replyResult.AIMessage;
         if (lastTokensTotal > 0)
         {
             Interlocked.Add(ref sessionTokensTotal, lastTokensTotal);
