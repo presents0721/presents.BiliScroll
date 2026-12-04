@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Presents.Shared.Media;
 using Alife.Framework;
 using Alife.Function.Vision;
 using Microsoft.Extensions.Logging;
@@ -105,7 +106,9 @@ public sealed class FrameVision
     {
         if (transcriber == null || !transcriber.Detect().FfmpegFound)
             return false;
-        return ResolveModel() != null;
+
+        // 视觉模型 / 纯 OCR 两选一即可：PPT 类没有模型也能靠 OCR 读字
+        return ResolveModel() != null || getConfig().FrameOcr;
     }
 
     // ---------------- 视觉模型解析（照抄 presents.Video 的可用做法）----------------
@@ -191,14 +194,19 @@ public sealed class FrameVision
             return "";
         }
 
+        BiliScrollConfig cfg = getConfig();
         IVisionModel? model = ResolveModel();
-        if (model == null)
+
+        // 没有视觉模型也行：开了 OCR 就能把这页的字读出来（PPT/图表类够用）
+        if (model == null && !cfg.FrameOcr)
         {
-            logger.LogDebug("抽帧识图不可用：没解析到视觉模型（请在角色里启用一个视觉模型模块）。");
+            logger.LogDebug("抽帧识图不可用：没解析到视觉模型，且未开启 OCR。");
             return "";
         }
 
-        BiliScrollConfig cfg = getConfig();
+        bool useOcr = cfg.FrameOcr;
+        int ocrMaxChars = Math.Clamp(cfg.OcrMaxChars, 80, 2000);
+
         int interval = Math.Max(3, cfg.FrameIntervalSec);
         int maxCount = Math.Clamp(cfg.FrameMaxCount, 1, 200);
         int maxWidth = Math.Clamp(cfg.FrameMaxWidth, 160, 1920);
@@ -279,7 +287,8 @@ public sealed class FrameVision
             }
 
             // 3) 全片概览：只拼这些「画面真正变过」的关键帧，格数多时按时间切成多张
-            if (cfg.FrameOverview)
+            //    纯 OCR 模式（没有视觉模型）时跳过——拼图是为了给模型看，没人看就没意义
+            if (cfg.FrameOverview && model != null)
             {
                 var overviewResult = await CaptureOverviewAsync(
                     model, cap.FfmpegPath, kept, columns, rows, perSheet, cellWidth, title, chars, dir, ct);
@@ -308,29 +317,58 @@ public sealed class FrameVision
                             ct.ThrowIfCancellationRequested();
                             (double time, string path) = kept[i];
 
-                            string prompt = BuildFramePrompt(
-                                time, title, subtitleHint, overview, history, chars, lookback > 0);
-
                             string desc = "";
-                            try
+
+                            // 有视觉模型才走识图；纯 OCR 模式直接读字
+                            if (model != null)
                             {
-                                desc = await model.QueryAsync(path, prompt, Math.Max(96, chars * 2), ct);
+                                string prompt = BuildFramePrompt(
+                                    time, title, subtitleHint, overview, history, chars, lookback > 0);
+
+                                try
+                                {
+                                    desc = await model.QueryAsync(path, prompt, Math.Max(96, chars * 2), ct);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception e)
+                                {
+                                    logger.LogDebug($"视觉识图单帧失败：{e.Message}");
+                                }
                             }
-                            catch (OperationCanceledException)
+
+                            // OCR：没模型时兜底；有模型且开了「总是附 OCR」时补原文；
+                            // 视觉那一次失败（desc 为空）也用它救回来
+                            string ocrText = "";
+                            if (useOcr && (model == null || cfg.OcrAlways || string.IsNullOrWhiteSpace(desc)))
                             {
-                                throw;
+                                try
+                                {
+                                    ocrText = await MediaOcr.ReadAsync(path, cfg.OcrLanguage, ocrMaxChars)
+                                        .ConfigureAwait(false);
+                                }
+                                catch (Exception e)
+                                {
+                                    logger.LogDebug($"关键帧 OCR 失败：{e.Message}");
+                                }
                             }
-                            catch (Exception e)
-                            {
-                                logger.LogDebug($"视觉识图单帧失败：{e.Message}");
-                            }
+
                             TryDelete(path);
 
-                            if (string.IsNullOrWhiteSpace(desc))
-                                continue;
+                            if (!string.IsNullOrWhiteSpace(desc))
+                                desc = Normalize(desc, chars);
 
-                            desc = Normalize(desc, chars);
-                            if (desc.Length == 0)
+                            if (ocrText.Length > 0)
+                            {
+                                string ocrLine = "[画面文字] " + Clip(ocrText, ocrMaxChars);
+                                desc = desc.Length == 0
+                                    ? "画面文字：" + Clip(ocrText, ocrMaxChars)
+                                    : desc + "\n  " + ocrLine;
+                            }
+
+                            if (string.IsNullOrWhiteSpace(desc))
                                 continue;
 
                             described[i] = desc;
@@ -363,7 +401,9 @@ public sealed class FrameVision
             }
 
             LastFrameCount = described.Count;
-            LastModelName = LastFrameCount > 0 ? ModelName(model) : "";
+            LastModelName = LastFrameCount == 0
+                ? ""
+                : model != null ? ModelName(model) : "OCR（本机）";
             return sb.ToString().Trim();
         }
         catch (OperationCanceledException)
