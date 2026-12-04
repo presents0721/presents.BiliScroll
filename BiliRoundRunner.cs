@@ -595,7 +595,7 @@ public sealed class BiliRoundRunner
     {
         if (transcriber == null || !transcriber.IsAvailable())
         {
-            Emit("info", $"  {v.Title}：无字幕，且本机未装 ffmpeg/whisper，跳过本地转写。");
+            Emit("info", $"  {v.Title}：无字幕，且本机未装 ffmpeg / 可用转写引擎，跳过本地转写。");
             return "";
         }
 
