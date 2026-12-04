@@ -39,12 +39,12 @@ public sealed class Transcriber
     readonly ILogger logger;
     readonly Func<BiliScrollConfig> getConfig;
     readonly string pluginDir;
-    readonly IAudioRecognizerProvider? recognizer;   // 框架 SenseVoice（为空时走 whisper.cpp）
+    readonly IAuditoryModel? recognizer;   // 框架 SenseVoice（为空时走 whisper.cpp）
 
     TranscribeCapability? cached;
     DateTime cachedAt = DateTime.MinValue;
 
-    public Transcriber(ILogger logger, Func<BiliScrollConfig> getConfig, string pluginDir, IAudioRecognizerProvider? recognizer = null)
+    public Transcriber(ILogger logger, Func<BiliScrollConfig> getConfig, string pluginDir, IAuditoryModel? recognizer = null)
     {
         this.logger = logger;
         this.getConfig = getConfig;
@@ -331,7 +331,7 @@ public sealed class Transcriber
     /// </summary>
     async Task<string?> RunSenseVoiceAsync(string wav, CancellationToken ct)
     {
-        IAudioRecognizerProvider? provider = recognizer;
+        IAuditoryModel? provider = recognizer;
         if (provider == null) return null;
 
         string ffmpeg = ResolveFfmpeg(getConfig());
@@ -354,9 +354,9 @@ public sealed class Transcriber
         Buffer.BlockCopy(pcm, 0, samples, 0, samples.Length * 4);
 
         var texts = new List<string>();
+        IAudioRecognizer rec = provider.CreateAudioRecognizer();
         try
         {
-            using IAudioRecognizer rec = provider.CreateAudioRecognizer();
             rec.Recognized += t =>
             {
                 string line = (t ?? "").Trim();
@@ -390,6 +390,11 @@ public sealed class Transcriber
         {
             logger.LogWarning($"SenseVoice 识别失败，回退 whisper：{e.Message}");
             return null;
+        }
+        finally
+        {
+            // 新 API：IAudioRecognizer 不再 IDisposable，必须由 model 销毁
+            provider.DestroyAudioRecognizer(rec);
         }
 
         return string.Join("。", texts);
